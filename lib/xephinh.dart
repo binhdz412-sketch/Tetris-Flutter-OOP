@@ -167,6 +167,7 @@ class Board {
     }
   }
 
+  // Return list of map {row: idx, uniform: bool, color: Color?}
   List<Map<String, dynamic>> clearFullRowsWithInfo() {
     List<Map<String, dynamic>> cleared = [];
     for (int r = rows - 1; r >= 0; r--) {
@@ -211,7 +212,7 @@ class Particle {
   Particle(this.pos, this.vel, this.color, this.life);
 }
 
-// ---------- SHAKE CONTROLLER ----------
+// ---------- SHAKE CONTROLLER (for subtle screen shake) ----------
 class ShakeController {
   double power = 0.0;
   void trigger(double p) {
@@ -236,7 +237,7 @@ class TetrisPage extends StatefulWidget {
 }
 
 class _TetrisPageState extends State<TetrisPage>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin { // <--- Cần cho AnimationController
   late Board board;
   late Piece current;
   late Piece nextPiece;
@@ -253,14 +254,11 @@ class _TetrisPageState extends State<TetrisPage>
   SharedPreferences? prefs;
   final List<Particle> particles = [];
 
-  // Tối ưu hiệu suất: Dùng AnimationController
+  // --- Tối ưu Hiệu suất: Thay Ticker bằng AnimationController ---
   late AnimationController _animationController;
   
-  // SỬ DỤNG 2 PLAYER: 1 cho BGM, 1 cho TẤT CẢ SFX
+  final AudioPlayer audioPlayer = AudioPlayer(); // single player for SFX
   final AudioPlayer bgmPlayer = AudioPlayer();
-  final AudioPlayer sfxPlayer = AudioPlayer(); 
-  
-
   bool soundAvailable = true;
   bool started = false;
   List<Point<int>> blockers = [];
@@ -269,12 +267,12 @@ class _TetrisPageState extends State<TetrisPage>
   String playerName = 'Player';
   late TextEditingController playerNameController;
 
-  // Biến hiệu ứng
+  // Effect variables
   final ShakeController shake = ShakeController();
   double flashOpacity = 0.0;
-  List<Offset> trailPositions = [];
-  double wavePhase = 0.0;
-  double hue = 0.0;
+  List<Offset> trailPositions = []; // small trail store (board-space)
+  double wavePhase = 0.0; // for wave background inside board
+  double hue = 0.0; // for gradient dynamic
 
   @override
   void initState() {
@@ -282,23 +280,23 @@ class _TetrisPageState extends State<TetrisPage>
     playerNameController = TextEditingController(text: playerName);
     board = Board();
     _initPrefs();
+
     _spawnInitial();
     
     // Timer cho logic game
     timer = Timer.periodic(const Duration(milliseconds: 16), _tick);
 
-    // Tối ưu hiệu suất: AnimationController cho UI effects
+    // --- Tối ưu Hiệu suất: Khởi tạo AnimationController ---
+    // Controller này sẽ chạy liên tục để cập nhật hiệu ứng (particles, wave, flash)
+    // mà không cần gọi setState().
     _animationController = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 2000))
-      ..addListener(_updateEffects)
-      ..repeat();
+        vsync: this, duration: const Duration(milliseconds: 2000));
+    _animationController.addListener(_updateEffects); // Gọi hàm cập nhật hiệu ứng
+    _animationController.repeat();
 
-    // Tối ưu âm thanh BGM
-    bgmPlayer.setPlayerMode(PlayerMode.mediaPlayer);
-    
-    // Tối ưu âm thanh SFX (dùng cho tất cả SFX)
-    // Chế độ lowLatency thường yêu cầu pre-load, nhưng sẽ phát nhanh hơn
-    sfxPlayer.setPlayerMode(PlayerMode.lowLatency);
+    // --- Tối ưu Âm thanh: Cấu hình PlayerMode ---
+    audioPlayer.setPlayerMode(PlayerMode.lowLatency); // Tối ưu cho SFX
+    bgmPlayer.setPlayerMode(PlayerMode.mediaPlayer); // Tối ưu cho BGM
   }
 
   Future<void> _initPrefs() async {
@@ -379,68 +377,58 @@ class _TetrisPageState extends State<TetrisPage>
     );
   }
 
-  void _spawnNext() async {
+  void _spawnNext() {
     current = nextPiece
       ..x = 3
       ..y = 0;
     nextPiece = _randomPiece();
-    
-    // Nếu khối mới va chạm ngay lập tức (Game Over)
     if (board.collides(current)) {
       gameOver = true;
-      bgmPlayer.stop();
-      _animationController.stop();
-
-      // Dùng sfxPlayer để phát Game Over
-      if (soundAvailable) {
-        try {
-          // Dùng await để đảm bảo âm thanh Game Over (dài) được ưu tiên
-          await sfxPlayer.play(AssetSource('sounds/gameover.wav'));
-        } catch (e) {
-          if (kDebugMode) print('Game Over sound err: $e');
-        }
-      }
-      
-      // Tạm dừng một chút để âm thanh có thể bắt đầu (quan trọng cho Web/Mobile)
-      await Future.delayed(const Duration(milliseconds: 100));
-
-      // Hiển thị dialog sau khi âm thanh đã được kích hoạt
-      if (mounted) {
-        _showGameOverDialog();
-      }
+      bgmPlayer.stop(); // Dừng nhạc nền
+      _animationController.stop(); // Dừng hiệu ứng
+      _showGameOverDialog();
+      _playSound('assets/sounds/gameover.wav');
     }
   }
 
-  // Hàm chạy 60fps, chỉ cập nhật biến hiệu ứng
+  // --- Tối ưu Hiệu suất: Hàm này chạy 60fps mà không gọi setState() ---
   void _updateEffects() {
+    // Cập nhật hạt
     _updateParticles();
+
+    // Cập nhật hiệu ứng sóng
     wavePhase += 0.04;
     hue = (hue + 0.3) % 360;
+
+    // Cập nhật hiệu ứng chớp (fade out)
     if (flashOpacity > 0) {
-      flashOpacity = max(0, flashOpacity - 0.015);
+      // Giảm dần opacity, max(0, ...) để không bị âm
+      flashOpacity = max(0, flashOpacity - 0.015); // ~1 giây để mờ hẳn
     }
-    // Kích hoạt build lại (chỉ để rung)
-    if (shake.power > 0 && mounted) {
-      setState(() {});
-    }
+
+    // Tự động repaint CustomPaint (vì nó lắng nghe _animationController)
   }
 
-  // Timer chạy logic game
+  // Hàm _tick cho logic game (chạy bởi Timer 16ms)
   void _tick(Timer t) {
     if (paused || gameOver) return;
     
+    // Tích lũy thời gian
     _accumulate += 16;
     
+    // Khi đủ thời gian tick (dựa trên level), thực hiện 1 bước game
     if (_accumulate >= tickMs) {
       _accumulate = 0;
-      _dropTick();
+      _dropTick(); // Hàm logic chính
     }
+
+    // KHÔNG CẦN setState cho hiệu ứng ở đây nữa
   }
 
   int _accumulate = 0;
 
-  // Hàm logic chính, CẦN setState
   void _dropTick() {
+    // Hàm logic game CẦN setState để cập nhật UI
     setState(() {
       if (!board.collides(current, dy: 1, level: level, blockers: blockers)) {
         current.y += 1;
@@ -448,10 +436,7 @@ class _TetrisPageState extends State<TetrisPage>
       } else {
         board.lockPiece(current);
         shake.trigger(3.5);
-        
-        // SFX: Lock
-        _playSFX('sounds/lock.wav');
-        
+        _playSound('assets/sounds/lock.wav');
         final cleared = board.clearFullRowsWithInfo();
         if (cleared.isNotEmpty) {
           int num = cleared.length;
@@ -476,10 +461,8 @@ class _TetrisPageState extends State<TetrisPage>
               }
             }
             if (all) bonus += fourRowsSameColorExtra;
-            _triggerFlash();
-            
-            // SFX: Tetris
-            _playSFX('sounds/tetris.wav');
+            _triggerFlash(); // Kích hoạt chớp
+            _playSound('assets/sounds/tetris.wav');
           }
           score += base + bonus;
           linesCleared += num;
@@ -491,9 +474,7 @@ class _TetrisPageState extends State<TetrisPage>
           for (final info in cleared)
             _emitParticlesForRow(
                 info['row'] as int, (info['color'] as Color?) ?? Colors.white);
-          
-          // SFX: Clear
-          _playSFX('sounds/clear.wav');
+          _playSound('assets/sounds/clear.wav');
         }
         _spawnNext();
       }
@@ -510,8 +491,10 @@ class _TetrisPageState extends State<TetrisPage>
       trailPositions.removeRange(0, trailPositions.length - 60);
   }
 
+  // --- Tối ưu Hiệu suất: Chỉ cần đặt opacity, _updateEffects sẽ lo việc mờ dần ---
   void _triggerFlash() {
     flashOpacity = 1.0;
+    // Không cần Timer.periodic ở đây nữa
   }
 
   void _emitParticlesForRow(int rowIndex, Color color) {
@@ -526,9 +509,10 @@ class _TetrisPageState extends State<TetrisPage>
     }
   }
 
-  // Hàm cập nhật hạt, không cần setState
+  // --- Tối ưu Hiệu suất: Xóa bỏ setState() trong hàm này ---
   void _updateParticles() {
     final dt = 16.0;
+    // bool changed=false; // Không cần nữa
     for (int i = particles.length - 1; i >= 0; i--) {
       final p = particles[i];
       p.life -= dt;
@@ -537,7 +521,7 @@ class _TetrisPageState extends State<TetrisPage>
         continue;
       }
       final dx = p.vel.dx;
-      final dy = p.vel.dy + 0.08;
+      final dy = p.vel.dy + 0.08; // gravity
       p.vel = Offset(dx * 0.996, dy);
       p.pos = p.pos + p.vel * (dt / 16.0);
     }
@@ -545,20 +529,17 @@ class _TetrisPageState extends State<TetrisPage>
       if (trailPositions.isNotEmpty && rnd.nextInt(3) == 0)
         trailPositions.removeAt(0);
     }
+    // KHÔNGG GỌI setState() ở đây
   }
-  
-  // HÀM PHÁT SFX TỐI ƯU CHO PHÁT LIÊN TỤC TRÊN THIẾT BỊ DI ĐỘNG
-  void _playSFX(String asset) {
+
+  void _playSound(String asset) async {
     if (!soundAvailable) return;
     try {
-      // Dùng lowLatency và KHÔNG DÙNG await
-      // Chế độ lowLatency giúp hệ thống tối ưu phát liên tục
-      sfxPlayer.play(AssetSource(asset.replaceFirst('sounds/', '')), 
-                     mode: PlayerMode.lowLatency, 
-                     volume: 1.0);
+      // Giữ nguyên logic replaceFirst của bạn, nó đã đúng
+      await audioPlayer.play(AssetSource(asset.replaceFirst('assets/', '')));
     } catch (e) {
       soundAvailable = false;
-      if (kDebugMode) print('SFX sound err: $e');
+      if (kDebugMode) print('sound err: $e');
     }
   }
 
@@ -566,6 +547,7 @@ class _TetrisPageState extends State<TetrisPage>
     try {
       await bgmPlayer.setVolume(0.4);
       await bgmPlayer.setReleaseMode(ReleaseMode.loop);
+      // Giữ nguyên logic path của bạn
       await bgmPlayer.play(AssetSource('sounds/game-minecraft-gaming-background-music-402451.mp3'));
     } catch (e) {
       if (kDebugMode) print('bgm err: $e');
@@ -575,16 +557,14 @@ class _TetrisPageState extends State<TetrisPage>
   void _moveLeft() {
     setState(() {
       if (!board.collides(current, dx: -1)) current.x -= 1;
-      // SFX: Move
-      _playSFX('sounds/move.wav');
+      _playSound('assets/sounds/move.wav');
     });
   }
 
   void _moveRight() {
     setState(() {
       if (!board.collides(current, dx: 1)) current.x += 1;
-      // SFX: Move
-      _playSFX('sounds/move.wav');
+      _playSound('assets/sounds/move.wav');
     });
   }
 
@@ -592,8 +572,7 @@ class _TetrisPageState extends State<TetrisPage>
     setState(() {
       if (!board.collides(current, dy: 1)) current.y += 1;
       _emitTrailForPiece();
-      // SFX: Drop
-      _playSFX('sounds/drop.wav');
+      _playSound('assets/sounds/drop.wav');
     });
   }
 
@@ -605,10 +584,7 @@ class _TetrisPageState extends State<TetrisPage>
       }
       board.lockPiece(current);
       shake.trigger(5.0);
-      
-      // SFX: Lock
-      _playSFX('sounds/lock.wav');
-      
+      _playSound('assets/sounds/lock.wav');
       final cleared = board.clearFullRowsWithInfo();
       if (cleared.isNotEmpty) {
         int num = cleared.length;
@@ -633,8 +609,7 @@ class _TetrisPageState extends State<TetrisPage>
           }
           if (all) bonus += fourRowsSameColorExtra;
           _triggerFlash();
-          // SFX: Tetris
-          _playSFX('sounds/tetris.wav');
+          _playSound('assets/sounds/tetris.wav');
         }
         score += base + bonus;
         linesCleared += num;
@@ -646,8 +621,7 @@ class _TetrisPageState extends State<TetrisPage>
         for (final info in cleared)
           _emitParticlesForRow(
               info['row'] as int, (info['color'] as Color?) ?? Colors.white);
-        // SFX: Clear
-        _playSFX('sounds/clear.wav');
+        _playSound('assets/sounds/clear.wav');
       }
       _spawnNext();
     });
@@ -665,8 +639,7 @@ class _TetrisPageState extends State<TetrisPage>
         else
           current = saved;
       }
-      // SFX: Rotate
-      _playSFX('sounds/rotate.wav');
+      _playSound('assets/sounds/rotate.wav');
     });
   }
 
@@ -674,11 +647,11 @@ class _TetrisPageState extends State<TetrisPage>
     setState(() {
       paused = !paused;
       if (paused) {
-        _animationController.stop();
-        bgmPlayer.pause();
+        _animationController.stop(); // Dừng hiệu ứng
+        bgmPlayer.pause(); // Dừng nhạc
       } else {
-        _animationController.repeat();
-        bgmPlayer.resume();
+        _animationController.repeat(); // Chạy lại hiệu ứng
+        bgmPlayer.resume(); // Chạy lại nhạc
       }
     });
   }
@@ -697,8 +670,8 @@ class _TetrisPageState extends State<TetrisPage>
       trailPositions.clear();
       flashOpacity = 0;
     });
-    _animationController.repeat();
-    _playBackgroundMusic();
+    _animationController.repeat(); // Khởi động lại hiệu ứng
+    _playBackgroundMusic(); // Chơi lại nhạc nền
   }
 
   void _saveScores() {
@@ -739,13 +712,10 @@ class _TetrisPageState extends State<TetrisPage>
   @override
   void dispose() {
     timer.cancel();
-    _animationController.removeListener(_updateEffects);
-    _animationController.dispose();
-    
-    // Đảm bảo dừng và giải phóng cả hai trình phát
+    _animationController.removeListener(_updateEffects); // Hủy listener
+    _animationController.dispose(); // Hủy controller
+    audioPlayer.dispose();
     bgmPlayer.dispose();
-    sfxPlayer.dispose(); 
-
     playerNameController.dispose();
     super.dispose();
   }
@@ -771,7 +741,7 @@ class _TetrisPageState extends State<TetrisPage>
   }
 
   // =========================================================================
-  // ==================== BUILD METHOD ====================
+  // ==================== BUILD METHOD ĐÃ ĐƯỢC TỐI ƯU ====================
   // =========================================================================
 
   @override
@@ -804,7 +774,7 @@ class _TetrisPageState extends State<TetrisPage>
                 trailPositions.clear();
                 _spawnInitial();
               });
-              _animationController.repeat();
+              _animationController.repeat(); // Đảm bảo hiệu ứng chạy khi Play
               _playBackgroundMusic();
             },
           ),
@@ -814,32 +784,35 @@ class _TetrisPageState extends State<TetrisPage>
 
     final Size size = MediaQuery.of(context).size;
     
-    // Logic Adaptive Layout
-    final Orientation orientation = MediaQuery.of(context).orientation;
-    final bool useVerticalLayout = orientation == Orientation.portrait;
-
+    // --- TỐI ƯU BỐ CỤC ---
+    // Tính toán không gian tối đa có thể dùng cho bảng game
+    // kToolbarHeight là chiều cao AppBar (thường là 56.0)
+    // 120 là chiều cao ước tính cho thanh điều khiển (80) + lề (40)
     final double maxSystemUIHeight = kToolbarHeight + 120;
     final double maxBoardHeight = size.height - maxSystemUIHeight;
     final double maxBoardWidth = size.width;
     
+    final bool isNarrowScreen = size.width < 600;
+
     double cellSize;
-    // Bố cục ngang
-    if (!useVerticalLayout) {
+    if (!isNarrowScreen) {
+      // Màn hình rộng (Tablet/Desktop)
       final double boardAreaWidth = size.width * 0.62;
-      final double boardAreaHeight = maxBoardHeight;
+      final double boardAreaHeight = size.height - kToolbarHeight - 120;
       final double cellSizeByHeight = (boardAreaHeight - 40) / rows;
       final double cellSizeByWidth = (boardAreaWidth - 40) / cols;
       cellSize = min(cellSizeByHeight, cellSizeByWidth).clamp(14.0, 36.0);
-    } 
-    // Bố cục dọc (Tối ưu hóa)
-    else {
-      // Tính toán để Board vừa vặn với chiều rộng màn hình (chiều rộng ưu tiên)
-      double cellW = (maxBoardWidth - 24) / cols; 
-      // Giới hạn Board không chiếm quá 60% chiều cao màn hình để nhường chỗ cho Info
-      double cellHMax = (maxBoardHeight * 0.60) / rows; 
+    } else {
+      // Màn hình hẹp (Điện thoại) - ĐÃ SỬA LẠI LOGIC
+      // Tính cell size để vừa cả ngang và dọc
+      double cellW = (maxBoardWidth - 24) / cols; // 24 = 12*2 margin
+      double cellH = (maxBoardHeight - 24) / rows; // 24 = 12*2 margin
       
-      cellSize = min(cellW, cellHMax).clamp(14.0, 36.0); 
+      // CellSize phải là min() của cả 2 để đảm bảo board
+      // không bị tràn ra ngoài theo cả 2 chiều
+      cellSize = min(cellW, cellH).clamp(14.0, 36.0);
     }
+    // --- KẾT THÚC TỐI ƯU BỐ CỤC ---
 
 
     // Kích thước Board cuối cùng
@@ -848,28 +821,23 @@ class _TetrisPageState extends State<TetrisPage>
 
     final Offset shakeOffset = shake.tick(rnd); 
 
-    // Kích thước ô "Next"
-    final double nextPieceBoxSize = useVerticalLayout ? (cellSize * 3.5) : (cellSize * 4.0);
-    final double nextPieceFontSize = useVerticalLayout ? 12.0 : 14.0;
-    final EdgeInsets nextPiecePadding = useVerticalLayout ? const EdgeInsets.all(4) : const EdgeInsets.all(8);
-
     Widget nextPieceWidget = Container(
       margin: const EdgeInsets.all(8),
-      padding: nextPiecePadding, 
+      padding: const EdgeInsets.all(8),
       decoration: BoxDecoration(border: Border.all(color: Colors.grey), color: Colors.black54),
       child: Column(
         children: [
-          Text('Next', style: TextStyle(fontSize: nextPieceFontSize)), 
+          const Text('Next', style: TextStyle(fontSize: 14)),
           const SizedBox(height: 4),
           if (level < 3)
             CustomPaint(
-              size: Size(nextPieceBoxSize, nextPieceBoxSize), 
+              size: Size(cellSize*4, cellSize*4), // Next Piece nhỏ hơn
               painter: NextPiecePainter(nextPiece, cellSize, cellPadding),
             )
           else
             Container(
-              width: nextPieceBoxSize, 
-              height: nextPieceBoxSize, 
+              width: cellSize*4,
+              height: cellSize*4,
               alignment: Alignment.center,
               child: const Text(
                 "???",
@@ -880,114 +848,83 @@ class _TetrisPageState extends State<TetrisPage>
       ),
     );
 
-
-    // TINH CHỈNH UI: Biến linh hoạt cho font/padding
-    final double topScoreTitleSize = useVerticalLayout ? 13.0 : 14.0;
-    final double topScoreNameSize = useVerticalLayout ? 11.0 : 12.0;
-    final double topScoreScoreSize = useVerticalLayout ? 10.0 : 11.0;
-    final EdgeInsets topScoreContainerPadding = useVerticalLayout ? const EdgeInsets.all(6) : const EdgeInsets.all(8);
-    final EdgeInsets topScoreRowPadding = useVerticalLayout ? const EdgeInsets.symmetric(vertical: 0.5) : const EdgeInsets.symmetric(vertical: 1.0);
-
-    // *** WIDGET TOP SCORES CHỈ HIỂN THỊ KHI GAME OVER HOẶC LUÔN HIỂN THỊ TRONG BỐ CỤC NGANG ***
-    Widget topScoresWidget = Container(
-      padding: topScoreContainerPadding, 
-      margin: useVerticalLayout ? const EdgeInsets.symmetric(horizontal: 12.0) : const EdgeInsets.all(0),
-      decoration: BoxDecoration(border: Border.all(color: Colors.grey), color: Colors.black54),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('Top Scores:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: topScoreTitleSize)), 
-          const SizedBox(height: 4),
-          for (int i=0;i<min(5, topScoresDetailed.length);i++) 
-            Padding(
-              padding: topScoreRowPadding, 
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text('${i+1}. ${topScoresDetailed[i].playerName}', style: TextStyle(fontWeight: FontWeight.w500, fontSize: topScoreNameSize)), 
-                  Text(
-                    '${topScoresDetailed[i].score} (${topScoresDetailed[i].date.day}/${topScoresDetailed[i].date.month})',
-                    style: TextStyle(fontWeight: FontWeight.bold, color: Colors.cyanAccent, fontSize: topScoreScoreSize), 
-                  ),
-                ],
-              ),
-            ),
-        ],
-      ),
-    );
-
-
     Widget infoPanel = SizedBox(
-      width: useVerticalLayout ? null : max(240.0, min(320.0, size.width*0.34)),
+      width: isNarrowScreen ? null : max(240.0, min(320.0, size.width*0.34)),
       child: Column(
-        mainAxisAlignment: useVerticalLayout ? MainAxisAlignment.center : MainAxisAlignment.start,
-        crossAxisAlignment: useVerticalLayout ? CrossAxisAlignment.center : CrossAxisAlignment.stretch,
+        mainAxisAlignment: isNarrowScreen ? MainAxisAlignment.center : MainAxisAlignment.start,
+        crossAxisAlignment: isNarrowScreen ? CrossAxisAlignment.center : CrossAxisAlignment.stretch,
         children: [
-          
-          // Bố cục DỌC (điện thoại) - Tối ưu hóa hiển thị
-          if (useVerticalLayout)
+          // Nếu màn hình hẹp, hiển thị thông tin quan trọng theo chiều ngang
+          if (isNarrowScreen)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12.0),
-              child: Column( // Column chính để xếp các khối info theo chiều dọc
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceAround,
                 children: [
-                  Row( // Row để xếp ngang Info và Next
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  nextPieceWidget,
+                  Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      // Gộp Score, Lines, Level, High Score vào một hàng duy nhất
-                      Expanded(
-                        child: Wrap(
-                          spacing: 12.0, // Khoảng cách giữa các mục
-                          runSpacing: 4.0,
-                          children: [
-                            _infoLabel('Score: $score', useVerticalLayout),
-                            _infoLabel('Lines: $linesCleared', useVerticalLayout),
-                            _infoLabel('Level: $level', useVerticalLayout),
-                            _infoLabel('High Score: $highScore', useVerticalLayout),
-                          ],
-                        ),
-                      ),
-                      // Ô Next Piece
-                      nextPieceWidget,
+                      _infoRow('Score', '$score'),
+                      _infoRow('Lines', '$linesCleared'),
+                      _infoRow('Level', '$level'),
+                      _infoRow('High Score', '$highScore'),
+                      if (paused) const Text('PAUSED', style: TextStyle(color: Colors.yellow, fontSize: 18, fontWeight: FontWeight.bold)),
+                      if (gameOver) const Text('GAME OVER', style: TextStyle(color: Colors.redAccent, fontSize: 18, fontWeight: FontWeight.bold)),
                     ],
                   ),
-                  const SizedBox(height: 8),
-                  // Hiển thị PAUSED/GAME OVER
-                  if (paused) const Center(child: Text('PAUSED', style: TextStyle(color: Colors.yellow, fontSize: 18, fontWeight: FontWeight.bold))),
-                  if (gameOver) const Center(child: Text('GAME OVER', style: TextStyle(color: Colors.redAccent, fontSize: 18, fontWeight: FontWeight.bold))),
-                  
-                  // Chỉ hiển thị Top Scores khi Game Over
-                  if (gameOver) ...[
-                    const SizedBox(height: 16),
-                    topScoresWidget,
-                  ],
                 ],
               ),
             )
-          // Bố cục NGANG (máy tính)
-          else 
+          else // Màn hình rộng, hiển thị dọc
             ...[
               const SizedBox(height: 8),
-              nextPieceWidget, 
+              nextPieceWidget,
               const SizedBox(height: 8),
-              _infoRow('Score', '$score', useVerticalLayout), 
-              _infoRow('Lines', '$linesCleared', useVerticalLayout),
-              _infoRow('Level', '$level', useVerticalLayout),
-              _infoRow('High Score', '$highScore', useVerticalLayout),
+              _infoRow('Score', '$score'),
+              _infoRow('Lines', '$linesCleared'),
+              _infoRow('Level', '$level'),
+              _infoRow('High Score', '$highScore'),
               const SizedBox(height: 8),
-              // *** LUÔN HIỂN THỊ TOP SCORES TRONG BỐ CỤC NGANG ***
-              topScoresWidget,
+              if (paused) const Text('PAUSED', style: TextStyle(color: Colors.yellow, fontSize: 28, fontWeight: FontWeight.bold), textAlign: TextAlign.center),
+              if (gameOver) const Text('GAME OVER', style: TextStyle(color: Colors.redAccent, fontSize: 28, fontWeight: FontWeight.bold), textAlign: TextAlign.center),
             ],
-          
-          // Hiển thị Paused/Game Over trong bố cục ngang (nếu là dọc thì đã hiển thị ở trên)
-          if (!useVerticalLayout)
-            Column( 
+
+          const SizedBox(height: 8),
+          // Bảng Top Scores
+          Container(
+            padding: const EdgeInsets.all(8),
+            margin: isNarrowScreen ? const EdgeInsets.symmetric(horizontal: 12.0) : const EdgeInsets.all(0),
+            decoration: BoxDecoration(border: Border.all(color: Colors.grey), color: Colors.black54),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Top Scores:', style: TextStyle(fontWeight: FontWeight.bold)),
+                const SizedBox(height: 4),
+                // Chỉ hiển thị top 5 trên điện thoại để tiết kiệm không gian
+                for (int i=0;i<min(5, topScoresDetailed.length);i++) 
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 1.0),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('${i+1}. ${topScoresDetailed[i].playerName}', style: const TextStyle(fontWeight: FontWeight.w500, fontSize: 12)),
+                        Text(
+                          '${topScoresDetailed[i].score} (${topScoresDetailed[i].date.day}/${topScoresDetailed[i].date.month})',
+                          style: const TextStyle(fontWeight: FontWeight.w600, color: Colors.cyanAccent, fontSize: 11),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (!isNarrowScreen)
+            Column( // Chỉ hiển thị 2 dòng này trên màn hình rộng
               children: [
                 const SizedBox(height: 20),
-                if (paused) const Text('PAUSED', style: TextStyle(color: Colors.yellow, fontSize: 28, fontWeight: FontWeight.bold), textAlign: TextAlign.center),
-                if (gameOver) const Text('GAME OVER', style: TextStyle(color: Colors.redAccent, fontSize: 28, fontWeight: FontWeight.bold), textAlign: TextAlign.center),
+                if (paused) const Text('PAUSED', style: TextStyle(color: Colors.yellow, fontSize: 28, fontWeight: FontWeight.bold)),
+                if (gameOver) const Text('GAME OVER', style: TextStyle(color: Colors.redAccent, fontSize: 28, fontWeight: FontWeight.bold)),
               ],
             )
         ],
@@ -998,8 +935,6 @@ class _TetrisPageState extends State<TetrisPage>
     Widget tetrisBoard = Transform.translate(
       offset: shakeOffset, 
       child: Container(
-        width: boardDisplayWidth + 12, 
-        height: boardDisplayHeight + 12,
         margin: const EdgeInsets.all(12),
         padding: const EdgeInsets.all(6),
         decoration: BoxDecoration(
@@ -1008,6 +943,9 @@ class _TetrisPageState extends State<TetrisPage>
         ),
         child: Stack(
           children: [
+            // --- TỐI ƯU HIỆU SUẤT ---
+            // CustomPaint sẽ tự động vẽ lại khi _animationController
+            // phát ra tín hiệu, mà không cần build lại toàn bộ widget
             CustomPaint(
               size: Size(boardDisplayWidth, boardDisplayHeight),
               painter: BoardPainterWithEffects(
@@ -1022,7 +960,7 @@ class _TetrisPageState extends State<TetrisPage>
                 wavePhase,
                 hue,
                 flashOpacity,
-                repaint: _animationController, // Tối ưu hiệu suất
+                repaint: _animationController, // <--- GẮN CONTROLLER VÀO ĐÂY
               ),
             ),
           ],
@@ -1033,16 +971,17 @@ class _TetrisPageState extends State<TetrisPage>
 
     // Bố cục chính
     Widget mainContent;
-    if (useVerticalLayout) {
-      // Bố cục cho điện thoại/tablet DỌC (Board trên, Info dưới)
+    if (isNarrowScreen) {
+      // Bố cục cho điện thoại (Chiều dọc)
       mainContent = Column(
         children: [
-          Center(child: tetrisBoard), // Board ở trên, căn giữa
-          Expanded(child: SingleChildScrollView(child: infoPanel)), // Info Panel ở dưới, cho phép cuộn
+          tetrisBoard, // Board ở trên
+          // Panel thông tin cuộn được ở dưới
+          Expanded(child: SingleChildScrollView(child: infoPanel)), 
         ],
       );
     } else {
-      // Bố cục cho tablet/desktop NGANG (Board trái, Info phải)
+      // Bố cục cho tablet/desktop (Chiều ngang)
       mainContent = Center(
         child: Row(
           mainAxisSize: MainAxisSize.min,
@@ -1076,7 +1015,7 @@ class _TetrisPageState extends State<TetrisPage>
             ),
             Container(
               color: Colors.black54,
-              padding: const EdgeInsets.all(8),
+              padding: const EdgeInsets.all(8), // Giảm padding 1 chút
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: [
@@ -1105,29 +1044,15 @@ class _TetrisPageState extends State<TetrisPage>
     );
   }
 
-  // Widget hiển thị thông tin dạng label (cho chế độ dọc)
-  Widget _infoLabel(String text, bool isVertical) {
-    const double fontSize = 13.0;
-    return Text(
-      text,
-      style: const TextStyle(fontSize: fontSize, fontWeight: FontWeight.bold),
-    );
-  }
-
-  // Widget hiển thị thông tin dạng Row (cho chế độ ngang)
-  Widget _infoRow(String name, String val, bool isVertical) {
-    // Font và padding nhỏ hơn nếu là chiều dọc (nhưng chế độ dọc không dùng hàm này)
-    final double fontSize = isVertical ? 12.0 : 13.0;
-    final double verticalPadding = isVertical ? 1.0 : 2.0;
-
+  Widget _infoRow(String name, String val) {
     return Padding(
-      padding: EdgeInsets.symmetric(vertical: verticalPadding, horizontal: 4), 
+      padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 4), // Điều chỉnh padding
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Text(name, style: TextStyle(fontSize: fontSize)),
+          Text(name, style: const TextStyle(fontSize: 13)), // Giảm cỡ chữ 1 chút
           SizedBox(width: 10),
-          Text(val, style: TextStyle(fontWeight: FontWeight.bold, fontSize: fontSize)),
+          Text(val, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
         ],
       ),
     );
@@ -1143,12 +1068,12 @@ class BoardPainterWithEffects extends CustomPainter {
   final List<Particle> particles;
   final int level;
   final List<Point<int>> blockers;
-  final List<Offset> trailPositions;
+  final List<Offset> trailPositions; // board coords
   final double wavePhase;
   final double hue;
   final double flashOpacity;
 
-  // Tối ưu hiệu suất: Thêm {Listenable? repaint}
+  // --- TỐI ƯU HIỆU SUẤT: Thêm {Listenable? repaint} vào constructor ---
   BoardPainterWithEffects(
     this.board,
     this.current,
@@ -1168,7 +1093,7 @@ class BoardPainterWithEffects extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final Paint p = Paint();
 
-    // 1) dynamic gradient background
+    // 1) dynamic gradient background inside board (based on hue)
     final Color bg1 = HSVColor.fromAHSV(1.0, hue % 360, 0.6, 0.18).toColor();
     final Color bg2 = HSVColor.fromAHSV(1.0, (hue + 50) % 360, 0.8, 0.22).toColor();
     final Rect boardRect = Offset.zero & size;
@@ -1176,7 +1101,7 @@ class BoardPainterWithEffects extends CustomPainter {
     canvas.drawRect(boardRect, p);
     p.shader = null;
 
-    // 2) energy wave
+    // 2) energy wave (inside board only)
     final wavePaint = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = max(1.0, cellSize * 0.06)
@@ -1184,7 +1109,7 @@ class BoardPainterWithEffects extends CustomPainter {
     final Path path = Path();
     final double w = size.width;
     final double h = size.height;
-    final double amp = 6 + (level.clamp(1, 8) * 0.8);
+    final double amp = 6 + (level.clamp(1, 8) * 0.8); // amplitude depends on level slightly
     for (double x = 0; x <= w; x += 6) {
       final double nx = x / w;
       final double y = h*0.5 + sin((nx * 6.0) + wavePhase) * amp * (0.5 + 0.5 * sin(wavePhase*0.3));
@@ -1202,6 +1127,7 @@ class BoardPainterWithEffects extends CustomPainter {
           p.color = color;
           canvas.drawRRect(RRect.fromRectAndRadius(rect, Radius.circular(cellSize*0.12)), p);
         } else {
+          // draw faint cell background for subtle grid
           final rect = Rect.fromLTWH(c*cellSize+padding, r*cellSize+padding, cellSize-2*padding, cellSize-2*padding);
           p.color = Colors.white.withOpacity(0.02);
           canvas.drawRRect(RRect.fromRectAndRadius(rect, Radius.circular(cellSize*0.08)), p);
@@ -1209,30 +1135,28 @@ class BoardPainterWithEffects extends CustomPainter {
       }
     }
 
-    // 4) trail glow (ĐÃ TỐI ƯU HÓA - LOẠI BỎ MaskFilter.blur)
+    // 4) trail glow (subtle) - draw behind current piece
     for (int i = 0; i < trailPositions.length; i++) {
-      // Độ mờ giảm dần
-      final alpha = (1.0 - (i / trailPositions.length)) * 0.20; 
+      final alpha = (1.0 - (i / trailPositions.length)) * 0.35;
       final pos = trailPositions[i];
-      // Vẽ một hình chữ nhật nhỏ hơn, mờ hơn (không dùng blur tốn kém)
-      final glowRect = Rect.fromLTWH(pos.dx*cellSize + cellSize*0.15, pos.dy*cellSize + cellSize*0.15, cellSize*0.7, cellSize*0.7);
-      
+      // Slightly bigger glow rect
+      final rect = Rect.fromLTWH(pos.dx*cellSize+padding*0.8, pos.dy*cellSize+padding*0.8, cellSize-2*padding*0.8, cellSize-2*padding*0.8);
+      p.maskFilter = MaskFilter.blur(BlurStyle.normal, cellSize*0.45);
       p.color = current.color.withOpacity(alpha);
-      canvas.drawRRect(RRect.fromRectAndRadius(glowRect, Radius.circular(cellSize*0.12)), p);
+      canvas.drawRRect(RRect.fromRectAndRadius(rect, Radius.circular(cellSize*0.12)), p);
+      p.maskFilter = null;
     }
-    
-    // 5) draw current piece
+
+    // 5) draw current piece (with slight glow)
     for (final cc in current.cells()) {
       if (cc.y>=0){
         final rect = Rect.fromLTWH(cc.x*cellSize+padding, cc.y*cellSize+padding, cellSize-2*padding, cellSize-2*padding);
-        
-        // Vẽ hiệu ứng đổ bóng mờ nhẹ nhàng hơn 
-        p.color = current.color.withOpacity(0.15); 
-        p.maskFilter = MaskFilter.blur(BlurStyle.normal, cellSize*0.25);
+        // glow
+        p.color = current.color.withOpacity(0.25);
+        p.maskFilter = MaskFilter.blur(BlurStyle.normal, cellSize*0.5);
         canvas.drawRRect(RRect.fromRectAndRadius(rect, Radius.circular(cellSize*0.12)), p);
+        // solid block
         p.maskFilter = null;
-        
-        // Vẽ khối chính
         p.color = current.color;
         canvas.drawRRect(RRect.fromRectAndRadius(rect, Radius.circular(cellSize*0.12)), p);
       }
@@ -1254,7 +1178,7 @@ class BoardPainterWithEffects extends CustomPainter {
       canvas.drawCircle(Offset(px, py), r, p);
     }
 
-    // 8) flash overlay
+    // 8) flash overlay (draw last)
     if (flashOpacity > 0) {
       final Paint fp = Paint()..color = Colors.white.withOpacity(flashOpacity.clamp(0.0, 1.0));
       canvas.drawRect(boardRect, fp);
